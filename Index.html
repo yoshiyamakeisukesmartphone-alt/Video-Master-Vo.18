@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>VideoMaster — Safari Mode</title>
+<style>
+:root{--bg:#0f1724;--fg:#e6eef6;--panel:#0b1220;--accent:#06b6d4;--danger:#ff3b30}
+[data-theme="light"]{--bg:#f5f5f5;--fg:#111;--panel:#ffffff}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,Segoe UI,Roboto,"Helvetica Neue",Arial}
+h1{margin:10px 0;text-align:center}
+.wrap{max-width:1200px;margin:8px auto;padding:10px;display:flex;flex-wrap:wrap;gap:12px;box-sizing:border-box;justify-content:center}
+.panel{background:var(--panel);padding:10px;border-radius:10px;box-shadow:0 6px 18px rgba(0,0,0,0.28);width:320px;box-sizing:border-box}
+.panel.full{width:100%;max-width:760px}
+ul{list-style:none;margin:8px 0;padding:0;max-height:320px;overflow:auto}
+li{display:flex;align-items:center;gap:8px;padding:8px;border-radius:8px;margin:6px 0;background:rgba(255,255,255,0.02);user-select:none}
+.name{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:grab}
+button{background:var(--accent);border:none;color:#fff;padding:6px 10px;border-radius:8px;cursor:pointer}
+.small{font-size:13px;padding:4px 8px}
+.danger{background:var(--danger)}
+.controls{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:8px}
+.video{width:100%;border-radius:10px;background:#000;display:block;margin:8px 0}
+.muted{opacity:0.45}
+#darkOverlay{position:fixed;inset:0;background:#000;z-index:9999;display:none}
+#darkOverlay .hint{position:absolute;bottom:12px;left:12px;color:#666;font-size:13px}
+@media(max-width:900px){.panel{width:100%}.panel.full{order:3}}
+body::-webkit-scrollbar{height:6px;width:6px}
+body{-webkit-user-select:none;-webkit-tap-highlight-color:transparent}
+</style>
+<script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.0/Sortable.min.js"></script>
+</head>
+<body>
+<h1>🎧 VideoMaster</h1>
+
+<div style="text-align:center;margin-bottom:6px">
+  <button id="themeToggle" class="small">🌗 テーマ切替</button>
+  <button id="darkLockBtn" class="small">⬛ 暗転してロック防止</button>
+</div>
+
+<div class="wrap">
+  <div class="panel">
+    <h3>プレイリスト</h3>
+    <input id="playlistSearch" type="text" placeholder="検索" style="width:100%;padding:6px;border-radius:6px;border:none;background:rgba(255,255,255,0.02);color:var(--fg);box-sizing:border-box">
+    <ul id="playlistList"></ul>
+    <div style="margin-top:8px;display:flex;gap:8px">
+      <button id="addPlaylist">＋ 新規</button>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h3>ファイル（選択プレイリストに追加）</h3>
+    <input id="fileSearch" type="text" placeholder="検索" style="width:100%;padding:6px;border-radius:6px;border:none;background:rgba(255,255,255,0.02);color:var(--fg);box-sizing:border-box">
+    <ul id="fileList"></ul>
+    <div style="margin-top:8px;display:flex;gap:8px;align-items:center">
+      <label for="fileInput" style="background:rgba(255,255,255,0.03);padding:6px 10px;border-radius:8px;cursor:pointer">＋ ファイル追加</label>
+      <input id="fileInput" type="file" accept="audio/*" multiple style="display:none">
+    </div>
+  </div>
+
+  <div class="panel full">
+    <video id="player" class="video" controls playsinline webkit-playsinline></video>
+    <div class="controls">
+      <button id="prevBtn">⏮</button>
+      <button id="playBtn">▶</button>
+      <button id="pauseBtn">⏸</button>
+      <button id="nextBtn">⏭</button>
+      <button id="loopBtn">🔁 ループ：オン</button>
+    </div>
+  </div>
+</div>
+
+<div id="darkOverlay"><div class="hint">暗転中。解除するにはもう一度ボタンを押すかタップしてください。</div></div>
+
+<script>
+/*
+  Final VideoMaster (Safari-optimized)
+  - Playlists saved to IndexedDB
+  - <video> element + MediaSession for better background handling
+  - Drag & drop order via Sortable
+  - Dark Lock (Wake Lock API preferred, fullscreen+overlay fallback)
+  - No export button included
+*/
+
+let playlists = [];
+let currentPlaylist = null;
+let currentIndex = 0;
+let loopMode = true;
+let db = null;
+
+let audioCtx = null, mediaSource = null, keepAliveSource = null, keepAliveGain = null;
+
+const player = document.getElementById('player');
+const fileInput = document.getElementById('fileInput');
+
+const openReq = indexedDB.open('VideoMaster_Final_v1', 1);
+openReq.onupgradeneeded = e => {
+  db = e.target.result;
+  if(!db.objectStoreNames.contains('playlists')) db.createObjectStore('playlists', { keyPath: 'name' });
+};
+openReq.onsuccess = e => {
+  db = e.target.result;
+  loadPlaylists();
+  const t = localStorage.getItem('vm-theme');
+  if(t) document.body.dataset.theme = t;
+};
+openReq.onerror = e => console.error('IndexedDB error', e);
+
+function savePlaylists(){
+  if(!db) return;
+  const tx = db.transaction('playlists', 'readwrite');
+  const store = tx.objectStore('playlists');
+  const clearReq = store.clear();
+  clearReq.onsuccess = () => { for(const p of playlists) store.put(p); };
+}
+
+function loadPlaylists(){
+  if(!db) return;
+  const tx = db.transaction('playlists','readonly');
+  const store = tx.objectStore('playlists');
+  const getAll = store.getAll();
+  getAll.onsuccess = () => {
+    playlists = getAll.result || [];
+    renderPlaylists();
+    if(playlists.length > 0 && !currentPlaylist) selectPlaylist(playlists[0].name);
+  };
+}
+
+// rendering playlists
+function renderPlaylists(){
+  const q = document.getElementById('playlistSearch').value.toLowerCase();
+  const ul = document.getElementById('playlistList');
+  ul.innerHTML = '';
+  playlists.filter(p => p.name.toLowerCase().includes(q)).forEach(p => {
+    const li = document.createElement('li');
+    const span = document.createElement('span'); span.className = 'name'; span.textContent = p.name;
+    span.onclick = () => selectPlaylist(p.name);
+    const ren = document.createElement('button'); ren.textContent = '✏️'; ren.className = 'small';
+    ren.onclick = e => { e.stopPropagation(); const nn = prompt('新しいプレイリスト名', p.name); if(nn){ p.name = nn; savePlaylists(); renderPlaylists(); } };
+    const del = document.createElement('button'); del.textContent = '×'; del.className = 'danger';
+    del.onclick = e => { e.stopPropagation(); if(confirm(`「${p.name}」を削除しますか？`)){ playlists = playlists.filter(x=>x.name!==p.name); savePlaylists(); renderPlaylists(); if(currentPlaylist===p.name){ currentPlaylist=null; renderFiles(); } } };
+    li.append(span, ren, del);
+    ul.appendChild(li);
+  });
+}
+
+// render files for selected playlist
+function renderFiles(){
+  const q = document.getElementById('fileSearch').value.toLowerCase();
+  const ul = document.getElementById('fileList');
+  ul.innerHTML = '';
+  const files = playlists.find(p=>p.name===currentPlaylist)?.files || [];
+  files.filter(f => f.name.toLowerCase().includes(q)).forEach((f,i) => {
+    const li = document.createElement('li');
+    const span = document.createElement('span'); span.className = 'name'; span.textContent = f.name; span.onclick = ()=>playFileIndex(i);
+    const del = document.createElement('button'); del.textContent = '×'; del.className = 'danger';
+    del.onclick = e => { e.stopPropagation(); if(confirm(`${f.name} を削除しますか？`)){ files.splice(i,1); const pl = playlists.find(p=>p.name===currentPlaylist); if(pl) pl.files = files; savePlaylists(); renderFiles(); } };
+    li.append(span, del);
+    ul.appendChild(li);
+  });
+
+  if(window.fileSortable) window.fileSortable.destroy();
+  window.fileSortable = Sortable.create(ul, {
+    animation: 150,
+    handle: '.name',
+    onEnd: e => {
+      const arr = playlists.find(p=>p.name===currentPlaylist)?.files || [];
+      const [moved] = arr.splice(e.oldIndex,1);
+      arr.splice(e.newIndex,0,moved);
+      const pl = playlists.find(p=>p.name===currentPlaylist); if(pl) pl.files = arr; savePlaylists(); renderFiles();
+    }
+  });
+}
+
+// file input handling
+document.getElementById('addPlaylist').onclick = ()=>{
+  const name = prompt('プレイリスト名'); if(!name) return;
+  playlists.push({ name, files: [] }); savePlaylists(); renderPlaylists();
+};
+
+document.getElementById('playlistSearch').oninput = renderPlaylists;
+document.getElementById('fileSearch').oninput = renderFiles;
+
+fileInput.onchange = async e => {
+  const fs = [...e.target.files];
+  if(!currentPlaylist){ alert('プレイリストを選択してください'); e.target.value = ''; return; }
+  const pl = playlists.find(p=>p.name===currentPlaylist);
+  for(const f of fs){
+    const data = await new Promise(res=>{ const r = new FileReader(); r.onload = ()=>res(r.result); r.readAsDataURL(f); });
+    pl.files.push({ name: f.name, data });
+  }
+  savePlaylists(); renderFiles(); e.target.value = '';
+};
+
+function selectPlaylist(name){
+  currentPlaylist = name;
+  renderFiles();
+}
+
+// playback helpers
+function getQueue(){ return playlists.find(p=>p.name===currentPlaylist)?.files || []; }
+
+async function playFileIndex(i){
+  const q = getQueue();
+  if(!q || !q[i]) return;
+  const item = q[i];
+  await ensureAudioContextConnected();
+  player.src = item.data;
+  setTimeout(()=>{ player.play().catch(()=>{}); }, 60);
+  currentIndex = i;
+  startKeepAlive();
+  updateButtons();
+}
+
+document.getElementById('playBtn').onclick = ()=>{ ensureAudioContextConnected().then(()=>{ player.play().catch(()=>{}); startKeepAlive(); updateButtons(); }); };
+document.getElementById('pauseBtn').onclick = ()=>{ player.pause(); stopKeepAlive(); updateButtons(); };
+document.getElementById('prevBtn').onclick = ()=>{ const q = getQueue(); if(!q.length) return; currentIndex = (currentIndex - 1 + q.length) % q.length; playFileIndex(currentIndex); };
+document.getElementById('nextBtn').onclick = ()=> nextTrack();
+document.getElementById('loopBtn').onclick = ()=> { loopMode = !loopMode; document.getElementById('loopBtn').textContent = `🔁 ループ：${loopMode ? 'オン' : 'オフ'}`; };
+
+function nextTrack(){
+  const q = getQueue();
+  if(!q || q.length===0) return;
+  if(audioCtx && audioCtx.state === 'suspended'){ audioCtx.resume().catch(()=>{}); }
+  if(currentIndex < q.length - 1){ currentIndex++; playFileIndex(currentIndex); }
+  else if(loopMode){ currentIndex = 0; playFileIndex(currentIndex); }
+}
+
+// AudioContext + media element source
+function ensureAudioContextConnected(){
+  return new Promise((resolve) => {
+    try{
+      if(!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if(audioCtx.state === 'suspended'){
+        audioCtx.resume().then(()=>{ connectMedia(); resolve(); }).catch(()=>resolve());
+      } else { connectMedia(); resolve(); }
+    }catch(e){ console.warn('AudioContext error', e); resolve(); }
+  });
+}
+function connectMedia(){
+  if(!mediaSource){
+    try{ mediaSource = audioCtx.createMediaElementSource(player); mediaSource.connect(audioCtx.destination); }catch(e){}
+  }
+}
+
+// gentle keep-alive
+function startKeepAlive(){
+  try{
+    if(!audioCtx) return;
+    if(keepAliveSource) return;
+    const sampleRate = audioCtx.sampleRate || 44100;
+    const buffer = audioCtx.createBuffer(1, sampleRate, sampleRate);
+    const src = audioCtx.createBufferSource();
+    src.buffer = buffer;
+    src.loop = true;
+    const gain = audioCtx.createGain();
+    gain.gain.value = 1e-6;
+    src.connect(gain);
+    gain.connect(audioCtx.destination);
+    try{ src.start(0); keepAliveSource = src; keepAliveGain = gain; }catch(e){ console.warn('keepAlive start failed', e); }
+  }catch(e){ console.warn('startKeepAlive error', e); }
+}
+function stopKeepAlive(){
+  try{
+    if(keepAliveSource){ try{ keepAliveSource.stop(); }catch(e){} try{ keepAliveSource.disconnect(); }catch(e){} keepAliveSource = null; }
+    if(keepAliveGain){ try{ keepAliveGain.disconnect(); }catch(e){} keepAliveGain = null; }
+  }catch(e){ console.warn('stopKeepAlive', e); }
+}
+
+// ended handling (auto next)
+player.addEventListener('ended', ()=>{
+  stopKeepAlive();
+  setTimeout(()=>{ if(audioCtx && audioCtx.state === 'suspended') audioCtx.resume().catch(()=>{}); nextTrack(); }, 80);
+});
+
+// events to control keep-alive and UI
+player.addEventListener('pause', ()=>{ stopKeepAlive(); updateButtons(); });
+player.addEventListener('play', ()=>{ ensureAudioContextConnected().then(()=>{ startKeepAlive(); updateButtons(); }); });
+player.addEventListener('playing', ()=> updateButtons());
+player.addEventListener('timeupdate', ()=> updateButtons());
+
+// update buttons visual/disabled
+function updateButtons(){
+  const q = getQueue();
+  const has = q && q.length>0;
+  const prev = document.getElementById('prevBtn');
+  const next = document.getElementById('nextBtn');
+  const play = document.getElementById('playBtn');
+  const pause = document.getElementById('pauseBtn');
+  prev.disabled = !has;
+  next.disabled = !has;
+  play.disabled = !has || !player.src;
+  pause.disabled = !has || player.paused;
+  prev.classList.toggle('muted', prev.disabled);
+  next.classList.toggle('muted', next.disabled);
+  play.classList.toggle('muted', play.disabled);
+  pause.classList.toggle('muted', pause.disabled);
+}
+
+// Media Session handlers
+if('mediaSession' in navigator){
+  navigator.mediaSession.setActionHandler('previoustrack', ()=>{ const q=getQueue(); if(q.length){ currentIndex = Math.max(0, currentIndex-1); playFileIndex(currentIndex); }});
+  navigator.mediaSession.setActionHandler('nexttrack', ()=>{ nextTrack(); });
+  navigator.mediaSession.setActionHandler('play', ()=>{ player.play().catch(()=>{}); });
+  navigator.mediaSession.setActionHandler('pause', ()=>{ player.pause(); });
+}
+
+// theme toggle
+document.getElementById('themeToggle').onclick = ()=> {
+  const t = document.body.dataset.theme === 'light' ? 'dark' : 'light';
+  document.body.dataset.theme = t;
+  localStorage.setItem('vm-theme', t);
+};
+
+// Dark Lock (wake lock + fullscreen fallback)
+let wakeLock = null;
+const darkBtn = document.getElementById('darkLockBtn');
+const darkOverlay = document.getElementById('darkOverlay');
+
+async function enableDarkLock(){
+  try{
+    if('wakeLock' in navigator){
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', ()=>{});
+      darkOverlay.style.display = 'none';
+      darkBtn.textContent = '解除：ロック防止オフ';
+      return;
+    }
+  }catch(e){
+    console.warn('wakeLock failed', e);
+  }
+
+  try{ await document.documentElement.requestFullscreen?.(); }catch(e){}
+  darkOverlay.style.display = 'block';
+  darkBtn.textContent = '解除：暗転中';
+}
+
+async function disableDarkLock(){
+  try{ if(wakeLock){ await wakeLock.release(); wakeLock = null; } }catch(e){}
+  if(document.fullscreenElement) {
+    try{ await document.exitFullscreen(); }catch(e){}
+  }
+  darkOverlay.style.display = 'none';
+  darkBtn.textContent = '⬛ 暗転してロック防止';
+}
+
+darkBtn.addEventListener('click', async ()=>{
+  if((wakeLock && !wakeLock.released) || darkOverlay.style.display === 'block'){
+    await disableDarkLock();
+  } else {
+    await enableDarkLock();
+  }
+});
+
+document.addEventListener('visibilitychange', async ()=>{
+  if(document.visibilityState === 'visible'){
+    if(darkOverlay.style.display === 'block' && !wakeLock){
+      try{ await enableDarkLock(); }catch(e){}
+    }
+  }
+});
+
+// initial render
+setTimeout(()=>{ renderPlaylists(); renderFiles(); updateButtons(); }, 200);
+</script>
+</body>
+</html>
